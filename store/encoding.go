@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Physical layout on the ordered key space of the B+tree. Every Redis key K
@@ -45,6 +46,10 @@ var sourceRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_.:-]{0,31}$`)
 // ValidSource reports whether s can be used as a source id: 1–32 characters
 // of lower-case letters, digits and _ . : -, starting with a letter or digit.
 func ValidSource(s string) bool { return sourceRE.MatchString(s) }
+
+// ReservedSource reports whether s is kept for VT-DB itself ("system:...").
+// Clients can't be given such an id.
+func ReservedSource(s string) bool { return strings.HasPrefix(s, "system:") }
 
 func cat(parts ...[]byte) []byte {
 	n := 0

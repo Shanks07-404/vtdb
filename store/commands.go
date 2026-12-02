@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Shanks07-404/vtdb"
+	"github.com/Shanks07-404/vtdb/internal/btree"
 )
 
 // Error replies, worded exactly as Redis 7 words them.
@@ -43,10 +44,13 @@ func init() {
 
 // op is one pipeline's view of the transaction.
 type op struct {
-	tx    *vtdb.Tx
-	now   int64 // one clock reading for the whole pipeline
-	stamp Stamp
-	lim   Limits
+	tx       *vtdb.Tx
+	now      int64 // one clock reading for the whole pipeline
+	stamp    Stamp
+	lim      Limits
+	base     btree.Hash // root hash the transaction started from
+	maxValue int        // largest tree value (for log entries)
+	changes  []Change   // this commit's log
 }
 
 func val(v any) Reply     { return Reply{Val: v} }
@@ -140,24 +144,24 @@ func (o *op) lookup(key string) (metaRec, bool, error) {
 		return metaRec{}, false, fmt.Errorf("%w: metadata of %q: %v", ErrLayout, key, err)
 	}
 	if m.exp != 0 && m.exp <= o.now {
-		return metaRec{}, false, o.purge(key, m)
+		return metaRec{}, false, o.purge(key, m, CauseExpiry)
 	}
 	return m, true, nil
 }
 
 // purge deletes every record of key.
-func (o *op) purge(key string, m metaRec) error {
+func (o *op) purge(key string, m metaRec, cause byte) error {
 	switch m.typ {
 	case typeString:
-		if _, err := o.tx.Delete(stringKey(key)); err != nil {
+		if err := o.del(stringKey(key), cause); err != nil {
 			return err
 		}
 	case typeHash:
-		if err := o.deleteFields(key); err != nil {
+		if err := o.deleteFields(key, cause); err != nil {
 			return err
 		}
 	}
-	if _, err := o.tx.Delete(metaKey(key)); err != nil {
+	if err := o.del(metaKey(key), cause); err != nil {
 		return err
 	}
 	if m.exp != 0 {
@@ -168,7 +172,7 @@ func (o *op) purge(key string, m metaRec) error {
 	return nil
 }
 
-func (o *op) deleteFields(key string) error {
+func (o *op) deleteFields(key string, cause byte) error {
 	var ks [][]byte
 	if err := o.tx.ScanPrefix(hashPrefix(key), func(k, _ []byte) bool {
 		ks = append(ks, bytes.Clone(k))
@@ -177,7 +181,7 @@ func (o *op) deleteFields(key string) error {
 		return err
 	}
 	for _, k := range ks {
-		if _, err := o.tx.Delete(k); err != nil {
+		if err := o.del(k, cause); err != nil {
 			return err
 		}
 	}
@@ -197,7 +201,7 @@ func (o *op) writeMeta(key string, old *metaRec, typ byte, exp int64) error {
 			return err
 		}
 	}
-	return o.tx.Put(metaKey(key), encodeMeta(o.stamp, typ, exp))
+	return o.put(metaKey(key), encodeMeta(o.stamp, typ, exp), CauseWrite, nil)
 }
 
 func (o *op) readPayload(k []byte) ([]byte, bool, error) {
@@ -305,12 +309,12 @@ func cmdSet(o *op, a []string) (Reply, error) {
 			exp = m.exp
 		}
 		if m.typ == typeHash {
-			if err := o.deleteFields(key); err != nil {
+			if err := o.deleteFields(key, CauseWrite); err != nil {
 				return Reply{}, err
 			}
 		}
 	}
-	if err := o.tx.Put(stringKey(key), encodeRecord(o.stamp, []byte(value))); err != nil {
+	if err := o.put(stringKey(key), encodeRecord(o.stamp, []byte(value)), CauseWrite, nil); err != nil {
 		return Reply{}, err
 	}
 	return val("OK"), o.writeMeta(key, old, typeString, exp)
@@ -344,7 +348,8 @@ func cmdIncr(o *op, a []string) (Reply, error) {
 		return fail(errOverflow), nil
 	}
 	cur++
-	if err := o.tx.Put(stringKey(key), encodeRecord(o.stamp, strconv.AppendInt(nil, cur, 10))); err != nil {
+	one := int64(1)
+	if err := o.put(stringKey(key), encodeRecord(o.stamp, strconv.AppendInt(nil, cur, 10)), CauseWrite, &one); err != nil {
 		return Reply{}, err
 	}
 	if !exists {
@@ -363,7 +368,7 @@ func cmdDel(o *op, a []string) (Reply, error) {
 			return Reply{}, err
 		}
 		if ok {
-			if err := o.purge(key, m); err != nil {
+			if err := o.purge(key, m, CauseWrite); err != nil {
 				return Reply{}, err
 			}
 			n++
@@ -426,7 +431,7 @@ func cmdExpire(o *op, a []string) (Reply, error) {
 		return val(int64(0)), nil
 	}
 	if when <= o.now {
-		return val(int64(1)), o.purge(key, m)
+		return val(int64(1)), o.purge(key, m, CauseWrite)
 	}
 	return val(int64(1)), o.writeMeta(key, &m, m.typ, when)
 }
@@ -467,7 +472,7 @@ func cmdHincrby(o *op, a []string) (Reply, error) {
 		return fail(errOverflow), nil
 	}
 	cur += incr
-	if err := o.tx.Put(hk, encodeRecord(o.stamp, strconv.AppendInt(nil, cur, 10))); err != nil {
+	if err := o.put(hk, encodeRecord(o.stamp, strconv.AppendInt(nil, cur, 10)), CauseWrite, &incr); err != nil {
 		return Reply{}, err
 	}
 	if !exists {

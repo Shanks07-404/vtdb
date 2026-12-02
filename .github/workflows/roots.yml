@@ -1,0 +1,55 @@
+name: roots
+# Daily public log of VT-DB's signed roots.
+#
+# Fetches /roots from the live server, checks every root against the
+# pinned public key and against everything published before (a rollback or
+# an edited past commit fails the job), then commits the new daily roots to
+# the `roots-log` branch. The log lives in git on GitHub, outside the
+# database owner's server, so a published root can't be quietly replaced.
+#
+# Inactive until the repository variables VTDB_URL (server base URL) and
+# VTDB_PUBLIC_KEY (hex, from `vtdb keygen`) are set.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: roots
+jobs:
+  publish:
+    if: vars.VTDB_URL != '' && vars.VTDB_PUBLIC_KEY != ''
+    runs-on: ubuntu-latest
+    env:
+      VTDB_URL: ${{ vars.VTDB_URL }}
+      VTDB_PUBLIC_KEY: ${{ vars.VTDB_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: go build -o "$RUNNER_TEMP/vtdb" ./cmd/vtdb
+      - name: Check out the roots log
+        run: |
+          if git ls-remote --exit-code --heads origin roots-log >/dev/null; then
+            git fetch --depth=1 origin roots-log:roots-log
+            git worktree add log roots-log
+          else
+            git worktree add --detach log
+            git -C log checkout --orphan roots-log
+            git -C log rm -rfq .
+          fi
+          mkdir -p log/roots
+      - name: Audit the server and add new roots
+        run: '"$RUNNER_TEMP/vtdb" audit log/roots'
+      - name: Publish
+        run: |
+          cd log
+          git add roots
+          if git diff --cached --quiet; then
+            echo "no new roots"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -qm "roots: $(date -u +%F)"
+          git push origin roots-log

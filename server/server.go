@@ -11,6 +11,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -42,7 +43,7 @@ func ParseTokens(spec string) (map[string]string, error) {
 		if len(tok) < MinTokenLen {
 			return nil, fmt.Errorf("tokens: token for %q is shorter than %d characters", src, MinTokenLen)
 		}
-		if !store.ValidSource(src) {
+		if !store.ValidSource(src) || store.ReservedSource(src) {
 			return nil, fmt.Errorf("tokens: invalid source id %q", src)
 		}
 		if _, dup := out[tok]; dup {
@@ -67,6 +68,8 @@ type Server struct {
 	tokens []token
 	lim    Limits
 	logf   func(string, ...any)
+	signer ed25519.PrivateKey // nil: integrity endpoints answer 501
+	admins map[string]bool    // sources allowed to read the commit log
 }
 
 // New builds a server. tokens maps bearer token -> source id.
@@ -74,9 +77,9 @@ func New(st *store.Store, tokens map[string]string, lim Limits) (*Server, error)
 	if len(tokens) == 0 {
 		return nil, errors.New("server: no tokens configured")
 	}
-	s := &Server{st: st, lim: lim, logf: log.Printf}
+	s := &Server{st: st, lim: lim, logf: log.Printf, admins: map[string]bool{"admin": true}}
 	for tok, src := range tokens {
-		if !store.ValidSource(src) {
+		if !store.ValidSource(src) || store.ReservedSource(src) {
 			return nil, fmt.Errorf("server: invalid source id %q", src)
 		}
 		s.tokens = append(s.tokens, token{sha256.Sum256([]byte(tok)), src})
@@ -119,6 +122,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
 	case "/pipeline":
 		s.pipeline(w, r)
+	case "/root", "/roots", "/proof", "/commits":
+		s.integrity(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "not found")
 	}
@@ -132,8 +137,7 @@ func (s *Server) pipeline(w http.ResponseWriter, r *http.Request) {
 	}
 	source, ok := s.authenticate(r)
 	if !ok {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		writeError(w, http.StatusUnauthorized, "Unauthorized")
+		unauthorized(w)
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.lim.MaxBody))

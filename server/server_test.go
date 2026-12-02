@@ -97,7 +97,7 @@ func TestAuthAndProvenance(t *testing.T) {
 	do(t, s, "POST", "/pipeline", adminTok, `[["HINCRBY","h","f",1]]`)
 	srcs := map[string]string{}
 	_ = st.Records(func(r store.Record) bool {
-		if r.Kind != 'x' {
+		if r.Kind != 'x' && r.Kind != 'c' {
 			srcs[string(r.Kind)+":"+r.Key] = r.Stamp.Source
 		}
 		return true

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 
 	"github.com/Shanks07-404/vtdb/internal/btree"
@@ -33,6 +32,9 @@ type Options struct {
 	NoSync bool
 	// CachePages is how many pages to keep in memory (default 4096).
 	CachePages int
+	// KeepRecent is how many recent commits stay readable with ViewAt
+	// (default 16, negative for none). Kept in memory only.
+	KeepRecent int
 }
 
 // DB is an open database file. It is safe for concurrent use: one writer at
@@ -54,6 +56,11 @@ type DB struct {
 	failed  error          // sticky: set when a write or fsync fails
 	closed  bool
 
+	snaps  []Snapshot      // persisted snapshots of the current commit
+	pinned map[uint64]bool // pages reachable from persisted snapshots
+	held   []uint64        // freed pages that are pinned: reusable once unpinned
+	recent []Snapshot      // last KeepRecent commits, in memory
+
 	cache *pageCache
 }
 
@@ -71,6 +78,9 @@ func Open(path string, opts *Options) (*DB, error) {
 	if o.CachePages <= 0 {
 		o.CachePages = 4096
 	}
+	if o.KeepRecent == 0 {
+		o.KeepRecent = 16
+	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
@@ -80,7 +90,7 @@ func Open(path string, opts *Options) (*DB, error) {
 		f.Close()
 		return nil, fmt.Errorf("vtdb: %s is in use by another process: %w", path, err)
 	}
-	db := &DB{path: path, file: f, opts: o, unlock: unlock, readers: map[uint64]int{}, cache: newPageCache(o.CachePages)}
+	db := &DB{path: path, file: f, opts: o, unlock: unlock, readers: map[uint64]int{}, pinned: map[uint64]bool{}, cache: newPageCache(o.CachePages)}
 	if err := db.load(); err != nil {
 		unlock()
 		f.Close()
@@ -185,18 +195,40 @@ func (db *DB) initFile() error {
 // the meta pages and npages that the root can't reach is free. This needs no
 // on-disk free list, so there is nothing extra to keep consistent across
 // crashes. The same walk verifies every page's Merkle hash, so a damaged file
-// is refused at open instead of returning wrong data later.
+// is refused at open instead of returning wrong data later. Retained
+// snapshots are walked and verified the same way, and their pages are pinned.
 func (db *DB) rebuildFreeList() error {
 	t := &btree.Tree{Root: db.meta.root, RootHash: db.meta.rootHash, Store: &readStore{db}}
 	st, err := t.Check()
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrCorrupt, err)
 	}
-	db.free = db.free[:0]
+	for p := range st.Pointers {
+		if p >= db.meta.npages {
+			return fmt.Errorf("%w: page %d past the end of the file", ErrCorrupt, p)
+		}
+	}
+	snaps, err := listSnapshots(t)
+	if err != nil {
+		return err
+	}
+	pinned, err := db.pinnedPages(snaps, db.meta.npages)
+	if err != nil {
+		return err
+	}
+	db.snaps, db.pinned = snaps, pinned
+	db.free, db.held = db.free[:0], db.held[:0]
 	for p := uint64(2); p < db.meta.npages; p++ {
-		if !st.Pointers[p] {
+		switch {
+		case st.Pointers[p]:
+		case pinned[p]:
+			db.held = append(db.held, p) // only snapshots use it: reusable once they're released
+		default:
 			db.free = append(db.free, p)
 		}
+	}
+	if db.opts.KeepRecent > 0 {
+		db.recent = []Snapshot{{Txid: db.meta.txid, RootHash: db.meta.rootHash, root: db.meta.root}}
 	}
 	return nil
 }
@@ -240,18 +272,28 @@ func (db *DB) readPage(ptr uint64) ([]byte, error) {
 }
 
 // releasePending moves pages freed by commit T to the free list once no open
-// reader's snapshot is older than T. Called with db.mu held.
+// reader's snapshot and no recent retained commit is older than T. Pages a
+// persisted snapshot still uses are held instead. Called with db.mu held.
 func (db *DB) releasePending() {
 	oldest := db.meta.txid
 	for txid := range db.readers {
 		oldest = min(oldest, txid)
 	}
+	if len(db.recent) > 0 {
+		oldest = min(oldest, db.recent[0].Txid)
+	}
 	keep := db.pending[:0]
 	for _, p := range db.pending {
-		if p.txid <= oldest {
-			db.free = append(db.free, p.pages...)
-		} else {
+		if p.txid > oldest {
 			keep = append(keep, p)
+			continue
+		}
+		for _, pg := range p.pages {
+			if db.pinned[pg] {
+				db.held = append(db.held, pg)
+			} else {
+				db.free = append(db.free, pg)
+			}
 		}
 	}
 	db.pending = keep
@@ -264,14 +306,17 @@ type Stats struct {
 	Keys      int
 	Depth     int
 	TreePages int
-	FreePages int
+	FreePages int // free now or once readers finish
 	FilePages uint64
 	PageSize  int
+
+	Snapshots     int // persisted snapshots, each fully verified
+	RetainedPages int // pages only retained snapshots still use
 }
 
 // Check verifies the whole database against its latest commit: every page's
-// Merkle hash, key order, tree balance, and that the free list and the tree
-// never share a page.
+// Merkle hash, key order and tree balance, the same for every retained
+// snapshot, and that free pages are never used by the tree or a snapshot.
 func (db *DB) Check() (Stats, error) {
 	var out Stats
 	err := db.View(func(tx *Tx) error {
@@ -279,30 +324,72 @@ func (db *DB) Check() (Stats, error) {
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrCorrupt, err)
 		}
+		snaps, err := listSnapshots(tx.tree)
+		if err != nil {
+			return err
+		}
+		pinned, err := db.pinnedPages(snaps, tx.meta.npages)
+		if err != nil {
+			return err
+		}
 		db.mu.Lock()
 		defer db.mu.Unlock()
-		free := append([]uint64{}, db.free...)
-		for _, p := range db.pending {
-			free = append(free, p.pages...)
+		current := tx.meta.txid == db.meta.txid
+		if current && (len(pinned) != len(db.pinned) || len(snaps) != len(db.snaps)) {
+			return fmt.Errorf("%w: in-memory snapshot state disagrees with the file", ErrCorrupt)
 		}
-		sort.Slice(free, func(i, j int) bool { return free[i] < free[j] })
-		for i, p := range free {
-			if st.Pointers[p] && p != 0 {
-				// A pending page may still belong to an older snapshot, but never to the newest tree.
-				if tx.meta.txid == db.meta.txid {
-					return fmt.Errorf("%w: page %d is both free and in use", ErrCorrupt, p)
+		seen := map[uint64]string{}
+		add := func(kind string, pages ...uint64) error {
+			for _, p := range pages {
+				if prev, dup := seen[p]; dup {
+					return fmt.Errorf("%w: page %d is %s and %s", ErrCorrupt, p, prev, kind)
+				}
+				seen[p] = kind
+				if p < 2 || p >= db.meta.npages {
+					return fmt.Errorf("%w: %s page %d out of range", ErrCorrupt, kind, p)
+				}
+				if current && st.Pointers[p] {
+					return fmt.Errorf("%w: page %d is both %s and in use", ErrCorrupt, p, kind)
 				}
 			}
-			if i > 0 && free[i-1] == p {
-				return fmt.Errorf("%w: page %d is free twice", ErrCorrupt, p)
+			return nil
+		}
+		if err := add("free", db.free...); err != nil {
+			return err
+		}
+		for _, p := range db.free {
+			if pinned[p] {
+				return fmt.Errorf("%w: page %d is free but a snapshot uses it", ErrCorrupt, p)
 			}
-			if p < 2 || p >= db.meta.npages {
-				return fmt.Errorf("%w: free page %d out of range", ErrCorrupt, p)
+		}
+		for _, pf := range db.pending {
+			if err := add("pending", pf.pages...); err != nil {
+				return err
+			}
+		}
+		if err := add("held", db.held...); err != nil {
+			return err
+		}
+		for _, p := range db.held {
+			if !pinned[p] {
+				return fmt.Errorf("%w: page %d is held but no snapshot uses it", ErrCorrupt, p)
+			}
+		}
+		retained, free := 0, 0
+		for p := range pinned {
+			if !st.Pointers[p] {
+				retained++
+			}
+		}
+		for p := range seen {
+			if !pinned[p] {
+				free++
 			}
 		}
 		out = Stats{
 			Txid: tx.meta.txid, RootHash: tx.meta.rootHash, Keys: st.Keys, Depth: st.Depth,
-			TreePages: st.Pages, FreePages: len(free), FilePages: db.meta.npages, PageSize: db.ps,
+			TreePages: st.Pages, FreePages: free, FilePages: db.meta.npages, PageSize: db.ps,
+			Snapshots: len(snaps), RetainedPages: retained,
 		}
 		return nil
 	})
