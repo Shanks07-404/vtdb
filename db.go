@@ -1,0 +1,318 @@
+// Package vtdb is a crash-safe, single-file key-value database built on a
+// copy-on-write Merkle B+tree. Every commit produces a root hash that
+// commits to the entire contents of the database.
+package vtdb
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/Shanks07-404/vtdb/internal/btree"
+)
+
+var (
+	ErrClosed   = errors.New("vtdb: database is closed")
+	ErrReadOnly = errors.New("vtdb: write in a read-only transaction")
+	ErrTxDone   = errors.New("vtdb: transaction has already finished")
+
+	ErrEmptyKey      = btree.ErrEmptyKey
+	ErrKeyTooLarge   = btree.ErrKeyTooLarge
+	ErrValueTooLarge = btree.ErrValueTooLarge
+)
+
+// Options configure Open. The zero value is a good default.
+type Options struct {
+	// PageSize for a new file (default 4096). Existing files keep theirs.
+	PageSize int
+	// NoSync skips fsync. Only for tests and benchmarks: a crash can lose or
+	// corrupt recent commits.
+	NoSync bool
+	// CachePages is how many pages to keep in memory (default 4096).
+	CachePages int
+}
+
+// DB is an open database file. It is safe for concurrent use: one writer at
+// a time, any number of readers, and readers never block the writer.
+type DB struct {
+	path   string
+	file   *os.File
+	opts   Options
+	ps     int
+	unlock func() error
+
+	wmu sync.Mutex // serialises write transactions
+
+	mu      sync.Mutex
+	meta    meta
+	free    []uint64       // pages safe to reuse now
+	pending []pendingFree  // pages freed by recent commits, maybe still visible to readers
+	readers map[uint64]int // snapshot txid -> open read transactions
+	failed  error          // sticky: set when a write or fsync fails
+	closed  bool
+
+	cache *pageCache
+}
+
+type pendingFree struct {
+	txid  uint64 // the commit that stopped using these pages
+	pages []uint64
+}
+
+// Open opens or creates a database file.
+func Open(path string, opts *Options) (*DB, error) {
+	o := Options{}
+	if opts != nil {
+		o = *opts
+	}
+	if o.CachePages <= 0 {
+		o.CachePages = 4096
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockFile(f)
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("vtdb: %s is in use by another process: %w", path, err)
+	}
+	db := &DB{path: path, file: f, opts: o, unlock: unlock, readers: map[uint64]int{}, cache: newPageCache(o.CachePages)}
+	if err := db.load(); err != nil {
+		unlock()
+		f.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func (db *DB) load() error {
+	info, err := db.file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
+		return db.initFile()
+	}
+	head := make([]byte, metaSize)
+	if _, err := db.file.ReadAt(head, 0); err != nil {
+		return fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	m0, err0 := decodeMeta(head)
+	// Meta slot 1 sits one page in. If slot 0 is damaged we don't know the page
+	// size, so try every legal one; a valid slot 1 must agree with its offset.
+	var m1 meta
+	err1 := errBadMeta
+	for _, ps := range candidatePageSizes(m0, err0) {
+		if _, err := db.file.ReadAt(head, int64(ps)); err != nil {
+			continue
+		}
+		if m, err := decodeMeta(head); err == nil && m.pageSize == ps {
+			m1, err1 = m, nil
+			break
+		}
+	}
+	var m meta
+	switch {
+	case err0 == nil && err1 == nil:
+		m = m0
+		if m1.txid > m0.txid {
+			m = m1
+		}
+	case err0 == nil:
+		m = m0
+	case err1 == nil:
+		m = m1
+	default:
+		return fmt.Errorf("%w: both meta pages are invalid (%v; %v)", ErrCorrupt, err0, err1)
+	}
+	ps := m.pageSize
+	if err0 == nil && err1 == nil && m0.pageSize != m1.pageSize {
+		return fmt.Errorf("%w: meta pages disagree on page size", ErrCorrupt)
+	}
+	if db.opts.PageSize != 0 && db.opts.PageSize != ps {
+		return fmt.Errorf("%w: file uses %d, options say %d", ErrPageSize, ps, db.opts.PageSize)
+	}
+	if int64(m.npages)*int64(ps) > info.Size() {
+		return fmt.Errorf("%w: file is shorter than its page count", ErrCorrupt)
+	}
+	db.ps, db.meta = ps, m
+	return db.rebuildFreeList()
+}
+
+func candidatePageSizes(m0 meta, err0 error) []int {
+	if err0 == nil {
+		return []int{m0.pageSize}
+	}
+	var out []int
+	for ps := 256; ps <= 65536; ps *= 2 {
+		out = append(out, ps)
+	}
+	return out
+}
+
+func (db *DB) initFile() error {
+	ps := db.opts.PageSize
+	if ps == 0 {
+		ps = 4096
+	}
+	if ps < 256 || ps > 65536 || ps&(ps-1) != 0 {
+		return fmt.Errorf("vtdb: page size must be a power of two between 256 and 65536")
+	}
+	m := meta{pageSize: ps, npages: 2}
+	page := m.encode(ps)
+	for slot := int64(0); slot < 2; slot++ {
+		if _, err := db.file.WriteAt(page, slot*int64(ps)); err != nil {
+			return err
+		}
+	}
+	if !db.opts.NoSync {
+		if err := db.file.Sync(); err != nil {
+			return err
+		}
+		if err := syncDir(filepath.Dir(db.path)); err != nil {
+			return err
+		}
+	}
+	db.ps, db.meta = ps, m
+	return nil
+}
+
+// rebuildFreeList finds free pages by walking the tree: every page between
+// the meta pages and npages that the root can't reach is free. This needs no
+// on-disk free list, so there is nothing extra to keep consistent across
+// crashes. The same walk verifies every page's Merkle hash, so a damaged file
+// is refused at open instead of returning wrong data later.
+func (db *DB) rebuildFreeList() error {
+	t := &btree.Tree{Root: db.meta.root, RootHash: db.meta.rootHash, Store: &readStore{db}}
+	st, err := t.Check()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	db.free = db.free[:0]
+	for p := uint64(2); p < db.meta.npages; p++ {
+		if !st.Pointers[p] {
+			db.free = append(db.free, p)
+		}
+	}
+	return nil
+}
+
+// Close waits for the current write transaction and closes the file.
+func (db *DB) Close() error {
+	db.wmu.Lock()
+	defer db.wmu.Unlock()
+	db.mu.Lock()
+	if db.closed {
+		db.mu.Unlock()
+		return nil
+	}
+	db.closed = true
+	db.mu.Unlock()
+	err := db.unlock()
+	if cerr := db.file.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// Path returns the file name.
+func (db *DB) Path() string { return db.path }
+
+// PageSize returns the file's page size.
+func (db *DB) PageSize() int { return db.ps }
+
+// readPage returns a committed page. Returned slices are never modified: a
+// reused page id gets a new buffer, so readers can keep the bytes they hold.
+func (db *DB) readPage(ptr uint64) ([]byte, error) {
+	if b, ok := db.cache.get(ptr); ok {
+		return b, nil
+	}
+	b := make([]byte, db.ps)
+	if _, err := db.file.ReadAt(b, int64(ptr)*int64(db.ps)); err != nil {
+		return nil, fmt.Errorf("vtdb: read page %d: %w", ptr, err)
+	}
+	db.cache.put(ptr, b)
+	return b, nil
+}
+
+// releasePending moves pages freed by commit T to the free list once no open
+// reader's snapshot is older than T. Called with db.mu held.
+func (db *DB) releasePending() {
+	oldest := db.meta.txid
+	for txid := range db.readers {
+		oldest = min(oldest, txid)
+	}
+	keep := db.pending[:0]
+	for _, p := range db.pending {
+		if p.txid <= oldest {
+			db.free = append(db.free, p.pages...)
+		} else {
+			keep = append(keep, p)
+		}
+	}
+	db.pending = keep
+}
+
+// Stats is the result of a full verification.
+type Stats struct {
+	Txid      uint64
+	RootHash  btree.Hash
+	Keys      int
+	Depth     int
+	TreePages int
+	FreePages int
+	FilePages uint64
+	PageSize  int
+}
+
+// Check verifies the whole database against its latest commit: every page's
+// Merkle hash, key order, tree balance, and that the free list and the tree
+// never share a page.
+func (db *DB) Check() (Stats, error) {
+	var out Stats
+	err := db.View(func(tx *Tx) error {
+		st, err := tx.tree.Check()
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrCorrupt, err)
+		}
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		free := append([]uint64{}, db.free...)
+		for _, p := range db.pending {
+			free = append(free, p.pages...)
+		}
+		sort.Slice(free, func(i, j int) bool { return free[i] < free[j] })
+		for i, p := range free {
+			if st.Pointers[p] && p != 0 {
+				// A pending page may still belong to an older snapshot, but never to the newest tree.
+				if tx.meta.txid == db.meta.txid {
+					return fmt.Errorf("%w: page %d is both free and in use", ErrCorrupt, p)
+				}
+			}
+			if i > 0 && free[i-1] == p {
+				return fmt.Errorf("%w: page %d is free twice", ErrCorrupt, p)
+			}
+			if p < 2 || p >= db.meta.npages {
+				return fmt.Errorf("%w: free page %d out of range", ErrCorrupt, p)
+			}
+		}
+		out = Stats{
+			Txid: tx.meta.txid, RootHash: tx.meta.rootHash, Keys: st.Keys, Depth: st.Depth,
+			TreePages: st.Pages, FreePages: len(free), FilePages: db.meta.npages, PageSize: db.ps,
+		}
+		return nil
+	})
+	return out, err
+}
+
+// readStore lets the btree read committed pages (used at open and by readers).
+type readStore struct{ db *DB }
+
+func (s *readStore) PageSize() int                 { return s.db.ps }
+func (s *readStore) Read(p uint64) ([]byte, error) { return s.db.readPage(p) }
+func (s *readStore) Write([]byte) (uint64, error)  { return 0, ErrReadOnly }
+func (s *readStore) Free(uint64)                   {}
