@@ -137,7 +137,9 @@ func TestCrashRecovery(t *testing.T) {
 			}
 		}
 
-		db, err := Open(path, nil)
+		// Same page size as the child: if it was killed before creating the
+		// file, this open creates it, and the next child must accept it.
+		db, err := Open(path, &Options{PageSize: 512})
 		if err != nil {
 			t.Fatalf("round %d: reopen after kill: %v", round, err)
 		}

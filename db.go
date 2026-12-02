@@ -4,6 +4,7 @@
 package vtdb
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -174,10 +175,10 @@ func (db *DB) initFile() error {
 	}
 	m := meta{pageSize: ps, npages: 2}
 	page := m.encode(ps)
-	for slot := int64(0); slot < 2; slot++ {
-		if _, err := db.file.WriteAt(page, slot*int64(ps)); err != nil {
-			return err
-		}
+	// Both meta pages in one write: a process killed here leaves an empty
+	// file (a new database next time) or a complete one, never a single page.
+	if _, err := db.file.WriteAt(append(bytes.Clone(page), page...), 0); err != nil {
+		return err
 	}
 	if !db.opts.NoSync {
 		if err := db.file.Sync(); err != nil {
