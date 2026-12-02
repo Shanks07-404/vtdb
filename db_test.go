@@ -428,3 +428,47 @@ func BenchmarkGet(b *testing.B) {
 		_ = db.View(func(tx *Tx) error { _, _, err := tx.Get([]byte(fmt.Sprintf("k%09d", i%100000))); return err })
 	}
 }
+
+// Regression (found by the week-3 store model test): pages allocated past
+// the end of the file and freed again in the same transaction were never
+// written but were still counted in the page count, so the next open
+// refused the file as truncated.
+func TestFreedTailPagesNotCounted(t *testing.T) {
+	path := tmpPath(t)
+	db := openT(t, path, &Options{PageSize: 256, NoSync: true})
+	put(t, db, "a", "1")
+	if err := db.Update(func(tx *Tx) error {
+		for i := 0; i < 60; i++ {
+			if err := tx.Put([]byte(fmt.Sprintf("k%03d", i)), bytes.Repeat([]byte("x"), 20)); err != nil {
+				return err
+			}
+		}
+		for i := 0; i < 60; i++ {
+			if _, err := tx.Delete([]byte(fmt.Sprintf("k%03d", i))); err != nil {
+				return err
+			}
+		}
+		return tx.Put([]byte("b"), []byte("2"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db = openT(t, path, nil)
+	defer db.Close()
+	if v, ok := get(t, db, "b"); !ok || v != "2" {
+		t.Fatalf("after reopen: %q %v", v, ok)
+	}
+	st, err := db.Check()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(path); fi.Size() < int64(st.FilePages)*256 {
+		t.Fatalf("file %d bytes < %d pages", fi.Size(), st.FilePages)
+	}
+	put(t, db, "c", "3") // freed holes are reusable
+	if _, err := db.Check(); err != nil {
+		t.Fatal(err)
+	}
+}

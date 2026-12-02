@@ -6,15 +6,25 @@
 //	vtdb put   <file> <key> <value>
 //	vtdb del   <file> <key>
 //	vtdb scan  <file> [prefix]
+//	vtdb dump  <file>             decoded keys, types, expiry and who wrote each value
+//	vtdb serve <file>             HTTP /pipeline server (env: VTDB_ADDR, VTDB_TOKENS)
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/Shanks07-404/vtdb"
+	"github.com/Shanks07-404/vtdb/server"
+	"github.com/Shanks07-404/vtdb/store"
 )
 
 func usage() {
@@ -24,7 +34,9 @@ func usage() {
   vtdb get   <file> <key>
   vtdb put   <file> <key> <value>
   vtdb del   <file> <key>
-  vtdb scan  <file> [prefix]`)
+  vtdb scan  <file> [prefix]
+  vtdb dump  <file>
+  vtdb serve <file>    env: VTDB_TOKENS="token=source,..." (required), VTDB_ADDR (default 127.0.0.1:8079)`)
 	os.Exit(2)
 }
 
@@ -33,7 +45,7 @@ func main() {
 		usage()
 	}
 	cmd, path, args := os.Args[1], os.Args[2], os.Args[3:]
-	if cmd != "put" {
+	if cmd != "put" && cmd != "serve" {
 		if _, err := os.Stat(path); err != nil {
 			fail(err)
 		}
@@ -91,12 +103,87 @@ func main() {
 				return true
 			})
 		})
+	case "dump":
+		err = dump(store.New(db, nil))
+	case "serve":
+		err = serve(db)
 	default:
 		usage()
 	}
 	if err != nil {
 		fail(err)
 	}
+}
+
+func dump(st *store.Store) error {
+	if err := st.CheckLayout(); err != nil {
+		return err
+	}
+	stamp := func(s store.Stamp) string {
+		return fmt.Sprintf("by %s at %s", s.Source, time.UnixMilli(s.Time).UTC().Format(time.RFC3339Nano))
+	}
+	return st.Records(func(r store.Record) bool {
+		switch r.Kind {
+		case 'm':
+			exp := "no expiry"
+			if r.Exp != 0 {
+				exp = "expires " + time.UnixMilli(r.Exp).UTC().Format(time.RFC3339Nano)
+			}
+			fmt.Printf("%q\t%s, %s, %s\n", r.Key, store.TypeName(r.Type), exp, stamp(r.Stamp))
+		case 's':
+			fmt.Printf("%q\t= %q  %s\n", r.Key, r.Value, stamp(r.Stamp))
+		case 'h':
+			fmt.Printf("%q\t[%q] = %q  %s\n", r.Key, r.Field, r.Value, stamp(r.Stamp))
+		}
+		return true
+	})
+}
+
+func serve(db *vtdb.DB) error {
+	tokens, err := server.ParseTokens(os.Getenv("VTDB_TOKENS"))
+	if err != nil {
+		return err
+	}
+	addr := os.Getenv("VTDB_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8079"
+	}
+	st := store.New(db, &store.Options{Logf: log.Printf})
+	h, err := server.New(st, tokens, server.DefaultLimits)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	sweepCtx, stopSweep := context.WithCancel(context.Background())
+	swept := make(chan struct{})
+	go func() { st.RunSweeper(sweepCtx, time.Second); close(swept) }()
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	log.Printf("vtdb: serving %s on http://%s (%d tokens)", db.Path(), addr, len(tokens))
+	select {
+	case err = <-errc:
+	case <-ctx.Done():
+		log.Printf("vtdb: shutting down")
+		shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = srv.Shutdown(shut)
+		cancel()
+	}
+	stopSweep()
+	<-swept
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	return err
 }
 
 func need(args []string, n int) {

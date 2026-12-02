@@ -175,6 +175,21 @@ func (tx *Tx) commit() error {
 		db.mu.Unlock()
 		return fmt.Errorf("vtdb: commit failed: %w", err)
 	}
+	// Pages allocated past the old end of the file and freed again before
+	// commit were never written. The file ends at the highest written page;
+	// trailing unwritten pages are dropped instead of being counted in npages
+	// (which would make the file look truncated at the next open). Unwritten
+	// pages below that end are holes that read as zeros; they are free.
+	npages := tx.meta.npages
+	for ptr := range tx.dirty {
+		npages = max(npages, ptr+1)
+	}
+	reuse := tx.reuse[:0]
+	for _, p := range tx.reuse {
+		if p < npages {
+			reuse = append(reuse, p)
+		}
+	}
 	ps := int64(db.ps)
 	for ptr, page := range tx.dirty {
 		if _, err := db.file.WriteAt(page, int64(ptr)*ps); err != nil {
@@ -189,7 +204,7 @@ func (tx *Tx) commit() error {
 	if testHookBeforeMeta != nil {
 		testHookBeforeMeta(db)
 	}
-	m := meta{pageSize: db.ps, txid: tx.meta.txid + 1, root: tx.tree.Root, rootHash: tx.tree.RootHash, npages: tx.npages}
+	m := meta{pageSize: db.ps, txid: tx.meta.txid + 1, root: tx.tree.Root, rootHash: tx.tree.RootHash, npages: npages}
 	if _, err := db.file.WriteAt(m.encode(db.ps), int64(m.txid%2)*ps); err != nil {
 		return fail(err)
 	}
@@ -205,7 +220,7 @@ func (tx *Tx) commit() error {
 	defer db.mu.Unlock()
 	db.meta = m
 	// Pages allocated but freed again before commit were never referenced.
-	db.free = append(db.free, tx.reuse...)
+	db.free = append(db.free, reuse...)
 	if len(tx.freed) > 0 {
 		db.pending = append(db.pending, pendingFree{txid: m.txid, pages: tx.freed})
 	}

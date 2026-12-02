@@ -3,6 +3,17 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.0
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      VTDB_REDIS_ADDR: 127.0.0.1:6379
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -13,7 +24,12 @@ jobs:
       - run: go test -race -count=1 ./...
       - name: Crash test, 300 kills
         run: VTDB_CRASH_ROUNDS=300 go test -run Crash -count=1 -v .
+      - name: Compatibility diff against Redis 7.0 (built binaries over the network)
+        run: REDIS_ADDR=127.0.0.1:6379 scripts/compat.sh
       - name: Fuzz briefly
         run: |
           go test ./internal/btree -run '^$' -fuzz FuzzDecode -fuzztime 30s
           go test . -run '^$' -fuzz FuzzOpen -fuzztime 30s
+          go test ./server -run '^$' -fuzz '^FuzzParsePipeline$' -fuzztime 30s
+          go test ./server -run '^$' -fuzz '^FuzzHandler$' -fuzztime 30s
+          go test ./store -run '^$' -fuzz '^FuzzStoreModel$' -fuzztime 30s
