@@ -50,19 +50,26 @@ type Options struct {
 	Now func() time.Time
 	// Logf receives sweeper errors (default: discarded).
 	Logf func(format string, args ...any)
+	// KeepDays is how long daily snapshots are retained (default 400;
+	// negative disables daily snapshots).
+	KeepDays int
 }
 
 // Store runs commands against a VT-DB database.
 type Store struct {
-	db   *vtdb.DB
-	now  func() time.Time
-	logf func(string, ...any)
-	lim  Limits
+	db       *vtdb.DB
+	now      func() time.Time
+	logf     func(string, ...any)
+	lim      Limits
+	keepDays int
 }
 
 // New wraps an open database.
 func New(db *vtdb.DB, o *Options) *Store {
-	s := &Store{db: db, now: time.Now, logf: func(string, ...any) {}, lim: LimitsFor(db.PageSize())}
+	s := &Store{db: db, now: time.Now, logf: func(string, ...any) {}, lim: LimitsFor(db.PageSize()), keepDays: 400}
+	if o != nil && o.KeepDays != 0 {
+		s.keepDays = o.KeepDays
+	}
 	if o != nil && o.Now != nil {
 		s.now = o.Now
 	}
@@ -75,6 +82,9 @@ func New(db *vtdb.DB, o *Options) *Store {
 // DB returns the underlying database.
 func (s *Store) DB() *vtdb.DB { return s.db }
 
+// Now reads the store's clock.
+func (s *Store) Now() time.Time { return s.now() }
+
 // Limits returns the size limits in force.
 func (s *Store) Limits() Limits { return s.lim }
 
@@ -83,13 +93,13 @@ func (s *Store) Limits() Limits { return s.lim }
 // means the storage layer failed and nothing was committed; command-level
 // errors are reported in the replies.
 func (s *Store) Exec(source string, cmds [][]string) ([]Reply, error) {
-	if !ValidSource(source) {
+	if !ValidSource(source) || ReservedSource(source) {
 		return nil, fmt.Errorf("store: invalid source id %q", source)
 	}
 	now := s.now().UnixMilli()
 	out := make([]Reply, len(cmds))
 	err := s.db.Update(func(tx *vtdb.Tx) error {
-		o := &op{tx: tx, now: now, stamp: Stamp{Source: source, Time: now}, lim: s.lim}
+		o := s.newOp(tx, now, source)
 		for i, c := range cmds {
 			r, err := o.exec(c)
 			if err != nil {
@@ -97,7 +107,7 @@ func (s *Store) Exec(source string, cmds [][]string) ([]Reply, error) {
 			}
 			out[i] = r
 		}
-		return nil
+		return s.finish(o, source)
 	})
 	if err != nil {
 		return nil, err
@@ -129,7 +139,7 @@ func (s *Store) Sweep(max int) (int, error) {
 		if err != nil {
 			return err
 		}
-		o := &op{tx: tx, now: now, lim: s.lim}
+		o := s.newOp(tx, now, SourceExpiry)
 		for _, d := range list {
 			v, ok, err := tx.Get(metaKey(d.key))
 			if err != nil {
@@ -145,14 +155,72 @@ func (s *Store) Sweep(max int) (int, error) {
 			if m.exp != d.at {
 				return fmt.Errorf("%w: expiry index for %q says %d, metadata says %d", ErrLayout, d.key, d.at, m.exp)
 			}
-			if err := o.purge(d.key, m); err != nil {
+			if err := o.purge(d.key, m, CauseExpiry); err != nil {
 				return err
 			}
 			n++
 		}
-		return nil
+		return s.finish(o, SourceExpiry)
 	})
 	return n, err
+}
+
+func (s *Store) newOp(tx *vtdb.Tx, now int64, source string) *op {
+	return &op{tx: tx, now: now, stamp: Stamp{Source: source, Time: now}, lim: s.lim,
+		base: tx.RootHash(), maxValue: btree.MaxValue(s.db.PageSize())}
+}
+
+// finish ends a commit that changed something: it takes the daily snapshot
+// if one is due and writes the commit log. A commit that changed nothing
+// writes nothing (and so doesn't commit at all).
+func (s *Store) finish(o *op, source string) error {
+	if len(o.changes) == 0 {
+		return nil
+	}
+	if err := s.daily(o); err != nil {
+		return err
+	}
+	return o.flushLog(source)
+}
+
+// daily retains the state before the first changing commit of each UTC
+// day (the state at the end of the previous one), and releases daily
+// snapshots older than KeepDays.
+func (s *Store) daily(o *op) error {
+	if s.keepDays < 0 || o.tx.Txid() == 0 {
+		return nil
+	}
+	snaps, err := o.tx.Snapshots()
+	if err != nil {
+		return err
+	}
+	now := time.UnixMilli(o.now).UTC()
+	today := now.Truncate(24 * time.Hour)
+	// The base commit's own time comes from its log header; a base that was
+	// committed before today is the state at the end of an earlier day.
+	base := o.tx.Txid()
+	baseTime := time.Time{}
+	if v, ok, err := o.tx.Get(commitKey(base, 0)); err != nil {
+		return err
+	} else if ok {
+		if st, _, err := decodeRecord(v); err == nil {
+			baseTime = time.UnixMilli(st.Time)
+		}
+	}
+	if baseTime.Before(today) && (len(snaps) == 0 || snaps[len(snaps)-1].Txid < base) {
+		if err := o.tx.RetainBase(now); err != nil {
+			return err
+		}
+	}
+	cutoff := now.Add(-time.Duration(s.keepDays) * 24 * time.Hour)
+	for _, sn := range snaps {
+		if sn.Time.Before(cutoff) {
+			if _, err := o.tx.Release(sn.Txid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // RunSweeper calls Sweep every interval until ctx is cancelled, draining all

@@ -40,6 +40,22 @@ func crashChild(path string) {
 					return err
 				}
 			}
+			// Retain a snapshot every 50 commits and keep only the last 3,
+			// so crashes also land in commits that change the snapshot list.
+			if c%50 == 0 {
+				if err := tx.RetainBase(time.Now()); err != nil {
+					return err
+				}
+				snaps, err := tx.Snapshots()
+				if err != nil {
+					return err
+				}
+				if len(snaps) > 3 {
+					if _, err := tx.Release(snaps[0].Txid); err != nil {
+						return err
+					}
+				}
+			}
 			return tx.Put([]byte("n"), []byte(strconv.Itoa(c+1)))
 		})
 		if err != nil {
@@ -121,7 +137,9 @@ func TestCrashRecovery(t *testing.T) {
 			}
 		}
 
-		db, err := Open(path, nil)
+		// Same page size as the child: if it was killed before creating the
+		// file, this open creates it, and the next child must accept it.
+		db, err := Open(path, &Options{PageSize: 512})
 		if err != nil {
 			t.Fatalf("round %d: reopen after kill: %v", round, err)
 		}

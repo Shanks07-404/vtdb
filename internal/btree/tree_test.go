@@ -315,3 +315,47 @@ func TestEveryByteIsProtected(t *testing.T) {
 		}
 	}
 }
+
+// Regression (found by the week-4 store model test): an internal entry's key
+// is its child's first key, so deleting a child's first key can replace a
+// separator with a longer one and grow the parent past a page. Random keys of
+// every length up to the limit, with many deletes, exercise that path.
+func TestModelVariableKeyLengths(t *testing.T) {
+	for _, ps := range []int{256, 512} {
+		for seed := int64(1); seed <= 4; seed++ {
+			r := rand.New(rand.NewSource(seed))
+			tr := &Tree{Store: newMem(ps)}
+			model := map[string][]byte{}
+			var keys [][]byte
+			for step := 0; step < 4000; step++ {
+				if r.Intn(5) < 3 || len(keys) == 0 {
+					k := make([]byte, 1+r.Intn(MaxKey(ps)))
+					for i := range k {
+						k[i] = byte('a' + r.Intn(3))
+					}
+					v := make([]byte, r.Intn(MaxValue(ps)+1))
+					if err := tr.Put(k, v); err != nil {
+						t.Fatal(err)
+					}
+					if _, ok := model[string(k)]; !ok {
+						keys = append(keys, k)
+					}
+					model[string(k)] = v
+				} else {
+					i := r.Intn(len(keys))
+					k := keys[i]
+					keys[i] = keys[len(keys)-1]
+					keys = keys[:len(keys)-1]
+					if found, err := tr.Delete(k); err != nil || !found {
+						t.Fatalf("delete: %v %v", found, err)
+					}
+					delete(model, string(k))
+				}
+			}
+			st, err := tr.Check()
+			if err != nil || st.Keys != len(model) {
+				t.Fatalf("ps %d seed %d: %v, %d keys vs %d", ps, seed, err, st.Keys, len(model))
+			}
+		}
+	}
+}

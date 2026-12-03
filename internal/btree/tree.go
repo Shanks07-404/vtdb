@@ -260,7 +260,7 @@ func (t *Tree) Delete(key []byte) (bool, error) {
 		t.Store.Free(e.Ptr)
 		n = child
 	}
-	return true, t.setRoot([]*Node{n})
+	return true, t.setRoot(t.split(n))
 }
 
 // remove returns the new version of the subtree at ptr (nil if it became
@@ -292,6 +292,19 @@ func (t *Tree) remove(ptr uint64, key []byte) (*Node, bool, error) {
 	switch {
 	case kid == nil:
 		entries = append(entries[:i], entries[i+1:]...)
+	case kid.Size() > t.Store.PageSize():
+		// The child's first key changed to a longer one somewhere below, so
+		// an internal node grew past a page: split it, as insert does.
+		parts := t.split(kid)
+		repl := make([]Entry, 0, len(parts))
+		for _, p := range parts {
+			e, err := t.write(p)
+			if err != nil {
+				return nil, true, err
+			}
+			repl = append(repl, e)
+		}
+		entries = append(entries[:i], append(repl, entries[i+1:]...)...)
 	default:
 		// Merge an underfull child with a neighbour when both fit in one page.
 		ps := t.Store.PageSize()

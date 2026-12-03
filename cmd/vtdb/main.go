@@ -7,22 +7,29 @@
 //	vtdb del   <file> <key>
 //	vtdb scan  <file> [prefix]
 //	vtdb dump  <file>             decoded keys, types, expiry and who wrote each value
-//	vtdb serve <file>             HTTP /pipeline server (env: VTDB_ADDR, VTDB_TOKENS)
+//	vtdb log   <file> [since]     the commit log: who changed what, with counter deltas
+//	vtdb serve <file>             HTTP server (env: VTDB_ADDR, VTDB_TOKENS, VTDB_SIGNING_KEY_FILE, VTDB_ADMIN_SOURCES)
+//	vtdb keygen <keyfile>         new Ed25519 signing key; prints the public key
+//	vtdb verify [-pub HEX] <bundle.json>       check a /proof bundle offline
+//	vtdb audit  [-pub HEX] -url URL <dir>      check the server against published roots; add new ones
 package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Shanks07-404/vtdb"
+	"github.com/Shanks07-404/vtdb/attest"
 	"github.com/Shanks07-404/vtdb/server"
 	"github.com/Shanks07-404/vtdb/store"
 )
@@ -36,11 +43,37 @@ func usage() {
   vtdb del   <file> <key>
   vtdb scan  <file> [prefix]
   vtdb dump  <file>
-  vtdb serve <file>    env: VTDB_TOKENS="token=source,..." (required), VTDB_ADDR (default 127.0.0.1:8079)`)
+  vtdb log   <file> [since]
+  vtdb serve <file>    env: VTDB_TOKENS="token=source,..." (required), VTDB_ADDR (default 127.0.0.1:8079),
+                       VTDB_SIGNING_KEY_FILE (enables /root, /roots, /proof), VTDB_ADMIN_SOURCES (default admin)
+  vtdb keygen <keyfile>
+  vtdb verify [-pub HEX] <bundle.json | ->
+  vtdb audit  [-pub HEX] -url URL <dir>`)
 	os.Exit(2)
 }
 
 func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	var err error
+	switch os.Args[1] {
+	case "keygen":
+		err = keygen(os.Args[2:])
+	case "verify":
+		err = verify(os.Args[2:])
+	case "audit":
+		err = audit(os.Args[2:])
+	default:
+		fileCommand()
+		return
+	}
+	if err != nil {
+		fail(err)
+	}
+}
+
+func fileCommand() {
 	if len(os.Args) < 3 {
 		usage()
 	}
@@ -105,6 +138,14 @@ func main() {
 		})
 	case "dump":
 		err = dump(store.New(db, nil))
+	case "log":
+		var since uint64
+		if len(args) > 0 {
+			if since, err = strconv.ParseUint(args[0], 10, 64); err != nil {
+				usage()
+			}
+		}
+		err = printLog(store.New(db, nil), since)
 	case "serve":
 		err = serve(db)
 	default:
@@ -135,6 +176,7 @@ func dump(st *store.Store) error {
 		case 'h':
 			fmt.Printf("%q\t[%q] = %q  %s\n", r.Key, r.Field, r.Value, stamp(r.Stamp))
 		}
+		// commit log ('c') and expiry index ('x') entries: see `vtdb log`
 		return true
 	})
 }
@@ -152,6 +194,19 @@ func serve(db *vtdb.DB) error {
 	h, err := server.New(st, tokens, server.DefaultLimits)
 	if err != nil {
 		return err
+	}
+	if path := os.Getenv("VTDB_SIGNING_KEY_FILE"); path != "" {
+		key, err := attest.LoadKey(path)
+		if err != nil {
+			return err
+		}
+		h.SetSigner(key)
+		log.Printf("vtdb: signing roots with key %s", attest.KeyID(key.Public().(ed25519.PublicKey)))
+	} else {
+		log.Printf("vtdb: VTDB_SIGNING_KEY_FILE not set: /root, /roots and /proof are disabled")
+	}
+	if a := os.Getenv("VTDB_ADMIN_SOURCES"); a != "" {
+		h.SetAdmins(strings.Split(a, ",")...)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

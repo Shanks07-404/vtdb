@@ -3,6 +3,7 @@ package vtdb
 import (
 	"bytes"
 	"fmt"
+	"time"
 
 	"github.com/Shanks07-404/vtdb/internal/btree"
 )
@@ -26,6 +27,8 @@ type Tx struct {
 	reuse  []uint64          // pages allocated and freed again inside this transaction
 	taken  []uint64          // pages taken from db.free (returned on rollback)
 	freed  []uint64          // committed pages this transaction stopped using
+
+	snapsChanged bool // RetainBase or Release was called
 }
 
 // View runs fn in a read transaction.
@@ -190,6 +193,19 @@ func (tx *Tx) commit() error {
 			reuse = append(reuse, p)
 		}
 	}
+	var snaps []Snapshot
+	var pinned map[uint64]bool
+	if tx.snapsChanged {
+		var err error
+		if snaps, err = listSnapshots(tx.tree); err == nil {
+			pinned, err = db.pinnedPages(snaps, npages)
+		}
+		if err != nil {
+			tx.done = false
+			tx.rollback()
+			return err
+		}
+	}
 	ps := int64(db.ps)
 	for ptr, page := range tx.dirty {
 		if _, err := db.file.WriteAt(page, int64(ptr)*ps); err != nil {
@@ -224,6 +240,15 @@ func (tx *Tx) commit() error {
 	if len(tx.freed) > 0 {
 		db.pending = append(db.pending, pendingFree{txid: m.txid, pages: tx.freed})
 	}
+	if tx.snapsChanged {
+		db.setSnapshots(snaps, pinned)
+	}
+	if db.opts.KeepRecent > 0 {
+		db.recent = append(db.recent, Snapshot{Txid: m.txid, RootHash: m.rootHash, Time: time.Now(), root: m.root})
+		if n := len(db.recent) - db.opts.KeepRecent; n > 0 {
+			db.recent = append(db.recent[:0], db.recent[n:]...)
+		}
+	}
 	db.releasePending()
 	return nil
 }
@@ -232,6 +257,9 @@ func (tx *Tx) commit() error {
 func (tx *Tx) Get(key []byte) ([]byte, bool, error) {
 	if tx.done {
 		return nil, false, ErrTxDone
+	}
+	if reserved(key) {
+		return nil, false, ErrReservedKey
 	}
 	v, ok, err := tx.tree.Get(key)
 	return bytes.Clone(v), ok, err
@@ -245,6 +273,9 @@ func (tx *Tx) Put(key, value []byte) error {
 	if !tx.writable {
 		return ErrReadOnly
 	}
+	if reserved(key) {
+		return ErrReservedKey
+	}
 	return tx.tree.Put(key, value)
 }
 
@@ -256,16 +287,37 @@ func (tx *Tx) Delete(key []byte) (bool, error) {
 	if !tx.writable {
 		return false, ErrReadOnly
 	}
+	if reserved(key) {
+		return false, ErrReservedKey
+	}
 	return tx.tree.Delete(key)
 }
 
 // Scan calls fn for each key in [start, end) in order; nil bounds are open.
 // The slices passed to fn must not be modified. Return false to stop.
+// Reserved keys (0x00...) are never shown.
 func (tx *Tx) Scan(start, end []byte, fn func(key, value []byte) bool) error {
 	if tx.done {
 		return ErrTxDone
 	}
+	first := []byte{1}
+	if bytes.Compare(start, first) < 0 {
+		start = first
+	}
+	if end != nil && bytes.Compare(end, start) <= 0 {
+		return nil
+	}
 	return tx.tree.Scan(start, end, fn)
+}
+
+// Prove returns a Merkle proof of what a lookup of key returns in this
+// transaction's snapshot (presence with its value, or absence). Verify it
+// with btree.VerifyProof against this transaction's RootHash.
+func (tx *Tx) Prove(key []byte) (*btree.Proof, error) {
+	if tx.done {
+		return nil, ErrTxDone
+	}
+	return tx.tree.Prove(key)
 }
 
 // ScanPrefix calls fn for each key that starts with prefix.

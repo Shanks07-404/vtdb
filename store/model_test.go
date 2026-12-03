@@ -28,11 +28,16 @@ type mkey struct {
 }
 
 type model struct {
-	keys map[string]*mkey
-	lim  Limits
+	keys   map[string]*mkey
+	lim    Limits
+	deltas map[string]int64 // source|key|field -> sum of counter increments
 }
 
-func newModel(lim Limits) *model { return &model{keys: map[string]*mkey{}, lim: lim} }
+func newModel(lim Limits) *model {
+	return &model{keys: map[string]*mkey{}, lim: lim, deltas: map[string]int64{}}
+}
+
+func deltaKey(src, key, field string) string { return src + "|" + key + "|" + field }
 
 func (m *model) live(k string, now int64) *mkey {
 	e := m.keys[k]
@@ -159,6 +164,7 @@ func (m *model) exec(st Stamp, a []string) Reply {
 			m.keys[a[1]] = e
 		}
 		e.str, e.sst = strconv.FormatInt(cur, 10), st
+		m.deltas[deltaKey(st.Source, a[1], "")]++
 		return Reply{Val: cur}
 	case "DEL":
 		var n int64
@@ -247,6 +253,7 @@ func (m *model) exec(st Stamp, a []string) Reply {
 		}
 		e.fields[a[2]] = strconv.FormatInt(cur+inc, 10)
 		e.fst[a[2]] = st
+		m.deltas[deltaKey(st.Source, a[1], a[2])] += inc
 		return Reply{Val: cur + inc}
 	case "HGETALL":
 		e := m.live(a[1], now)
@@ -407,8 +414,45 @@ func compareState(t testing.TB, s *Store, m *model, now int64, swept bool) {
 	if err := s.CheckLayout(); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.CheckLog(); err != nil {
+		t.Fatal(err)
+	}
+	commits, err := s.Commits(0, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, c := range commits {
+		for _, ch := range c.Changes {
+			if ch.HasDelta {
+				if ch.Cause != CauseWrite {
+					t.Fatalf("commit %d: counter delta with cause %c", c.Txid, ch.Cause)
+				}
+				got[deltaKey(c.Stamp.Source, ch.Rec.Key, ch.Rec.Field)] += ch.Delta
+			}
+			if ch.Cause == CauseExpiry && c.Stamp.Source != SourceExpiry && ch.Kind != ChangeDelete {
+				t.Fatalf("commit %d: expiry cause on a put", c.Txid)
+			}
+		}
+	}
+	for k, v := range m.deltas {
+		if v == 0 {
+			delete(m.deltas, k)
+		}
+	}
+	for k, v := range got {
+		if v == 0 {
+			delete(got, k)
+		}
+	}
+	if !reflect.DeepEqual(got, m.deltas) {
+		t.Fatalf("per-source counter deltas from the log:\n got %v\nwant %v", got, m.deltas)
+	}
 	disk := map[string]*mkey{}
-	err := s.Records(func(r Record) bool {
+	err = s.Records(func(r Record) bool {
+		if r.Kind == 'c' || r.Kind == 'x' {
+			return true
+		}
 		e := disk[r.Key]
 		if e == nil {
 			e = &mkey{fields: map[string]string{}, fst: map[string]Stamp{}}

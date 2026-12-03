@@ -28,8 +28,10 @@ jobs:
         run: REDIS_ADDR=127.0.0.1:6379 scripts/compat.sh
       - name: Fuzz briefly
         run: |
-          go test ./internal/btree -run '^$' -fuzz FuzzDecode -fuzztime 30s
+          go test ./internal/btree -run '^$' -fuzz '^FuzzDecode$' -fuzztime 30s
           go test . -run '^$' -fuzz FuzzOpen -fuzztime 30s
           go test ./server -run '^$' -fuzz '^FuzzParsePipeline$' -fuzztime 30s
           go test ./server -run '^$' -fuzz '^FuzzHandler$' -fuzztime 30s
           go test ./store -run '^$' -fuzz '^FuzzStoreModel$' -fuzztime 30s
+          go test ./internal/btree -run '^$' -fuzz '^FuzzVerifyProof$' -fuzztime 30s
+          go test ./attest -run '^$' -fuzz '^FuzzBundle$' -fuzztime 30s

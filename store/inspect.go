@@ -10,7 +10,7 @@ import (
 
 // Record is one decoded tree entry of the type layer.
 type Record struct {
-	Kind  byte   // 's' string, 'h' hash field, 'm' metadata, 'x' expiry index
+	Kind  byte   // 's' string, 'h' hash field, 'm' metadata, 'x' expiry index, 'c' commit log entry
 	Key   string // Redis key
 	Field string // hash field (Kind 'h')
 	Value []byte // string value or hash field value (Kinds 's', 'h')
@@ -66,6 +66,11 @@ func decodeEntry(k, v []byte) (Record, error) {
 			return bad("malformed expiry index entry")
 		}
 		return Record{Kind: 'x', Key: key, Exp: at}, nil
+	case bytes.HasPrefix(k, pfxCommit):
+		if len(k) != len(pfxCommit)+12 {
+			return bad("malformed commit log key")
+		}
+		return Record{Kind: 'c'}, nil
 	}
 	return bad("unknown prefix")
 }
