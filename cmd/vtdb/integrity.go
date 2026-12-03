@@ -56,8 +56,8 @@ func trustedKey(fs *flag.FlagSet, args []string) (ed25519.PublicKey, []string, e
 	return pub, fs.Args(), err
 }
 
-// verify [-pub HEX] <bundle.json | ->: check a proof bundle offline.
-func verify(args []string) error {
+// verifyBundle: verify [-pub HEX] <bundle.json | ->: check a proof bundle offline.
+func verifyBundle(args []string) error {
 	pub, rest, err := trustedKey(flag.NewFlagSet("verify", flag.ExitOnError), args)
 	if err != nil {
 		return err

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Shanks07-404/vtdb"
 	"github.com/Shanks07-404/vtdb/internal/btree"
+	"github.com/Shanks07-404/vtdb/verify"
 )
 
 // Reply is the result of one command: Err is set if the command failed,
@@ -53,6 +54,15 @@ type Options struct {
 	// KeepDays is how long daily snapshots are retained (default 400;
 	// negative disables daily snapshots).
 	KeepDays int
+	// Policy, if set, verifies every write pipeline before it is applied.
+	Policy *verify.Policy
+	// OnVerdict, if set, is called after each verified pipeline commits,
+	// with the policy's decision (for logging and evaluation).
+	OnVerdict func(w *verify.Write, d verify.Decision)
+	// MaxQuarantine caps stored quarantine/rejection records (default
+	// 10,000). Past it, rejected pipelines aren't recorded and pipelines that
+	// would be quarantined are rejected.
+	MaxQuarantine int
 }
 
 // Store runs commands against a VT-DB database.
@@ -62,11 +72,23 @@ type Store struct {
 	logf     func(string, ...any)
 	lim      Limits
 	keepDays int
+
+	policy        *verify.Policy
+	onVerdict     func(*verify.Write, verify.Decision)
+	maxQuarantine int
+	qCount        int // stored quarantine records; -1 until counted (only touched inside write transactions)
 }
 
 // New wraps an open database.
 func New(db *vtdb.DB, o *Options) *Store {
-	s := &Store{db: db, now: time.Now, logf: func(string, ...any) {}, lim: LimitsFor(db.PageSize()), keepDays: 400}
+	s := &Store{db: db, now: time.Now, logf: func(string, ...any) {}, lim: LimitsFor(db.PageSize()), keepDays: 400,
+		maxQuarantine: 10000, qCount: -1}
+	if o != nil {
+		s.policy, s.onVerdict = o.Policy, o.OnVerdict
+		if o.MaxQuarantine > 0 {
+			s.maxQuarantine = o.MaxQuarantine
+		}
+	}
 	if o != nil && o.KeepDays != 0 {
 		s.keepDays = o.KeepDays
 	}
@@ -98,8 +120,29 @@ func (s *Store) Exec(source string, cmds [][]string) ([]Reply, error) {
 	}
 	now := s.now().UnixMilli()
 	out := make([]Reply, len(cmds))
+	var w *verify.Write
+	var decision verify.Decision
+	if s.policy != nil {
+		if w = verify.NewWrite(source, time.UnixMilli(now), cmds); !s.policy.Applies(w) {
+			w = nil
+		}
+	}
 	err := s.db.Update(func(tx *vtdb.Tx) error {
 		o := s.newOp(tx, now, source)
+		if w != nil {
+			var err error
+			if decision, err = s.policy.Check(w, o); err != nil {
+				return err
+			}
+			if decision.Action != verify.Accept {
+				held, err := s.hold(o, w, decision)
+				if err != nil {
+					return err
+				}
+				copy(out, held)
+				return nil
+			}
+		}
 		for i, c := range cmds {
 			r, err := o.exec(c)
 			if err != nil {
@@ -112,8 +155,17 @@ func (s *Store) Exec(source string, cmds [][]string) ([]Reply, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w != nil {
+		s.policy.Observe(w, decision.Action)
+		if s.onVerdict != nil {
+			s.onVerdict(w, decision)
+		}
+	}
 	return out, nil
 }
+
+// Policy returns the verification policy (nil if none).
+func (s *Store) Policy() *verify.Policy { return s.policy }
 
 // Sweep deletes up to max keys whose expiry has passed, in one transaction,
 // walking the expiry index in time order. It returns how many it deleted.
@@ -180,7 +232,31 @@ func (s *Store) finish(o *op, source string) error {
 	if err := s.daily(o); err != nil {
 		return err
 	}
+	if err := o.markTime(); err != nil {
+		return err
+	}
 	return o.flushLog(source)
+}
+
+// timeKey holds the time of the last commit that stored anything, so the
+// daily-snapshot rule knows when any base state was committed.
+var timeKey = []byte("t|")
+
+func (o *op) markTime() error {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(o.now))
+	return o.tx.Put(timeKey, b[:])
+}
+
+func commitTime(tx *vtdb.Tx) (time.Time, error) {
+	v, ok, err := tx.Get(timeKey)
+	if err != nil || !ok {
+		return time.Time{}, err
+	}
+	if len(v) != 8 {
+		return time.Time{}, fmt.Errorf("%w: commit time record", ErrLayout)
+	}
+	return time.UnixMilli(int64(binary.BigEndian.Uint64(v))), nil
 }
 
 // daily retains the state before the first changing commit of each UTC
@@ -196,18 +272,20 @@ func (s *Store) daily(o *op) error {
 	}
 	now := time.UnixMilli(o.now).UTC()
 	today := now.Truncate(24 * time.Hour)
-	// The base commit's own time comes from its log header; a base that was
-	// committed before today is the state at the end of an earlier day.
+	// The base commit's time is in its t| record (written by every commit
+	// that stores anything); a base committed before today is the state at
+	// the end of an earlier day. At most one snapshot per UTC day.
 	base := o.tx.Txid()
-	baseTime := time.Time{}
-	if v, ok, err := o.tx.Get(commitKey(base, 0)); err != nil {
+	baseTime, err := commitTime(o.tx)
+	if err != nil {
 		return err
-	} else if ok {
-		if st, _, err := decodeRecord(v); err == nil {
-			baseTime = time.UnixMilli(st.Time)
-		}
 	}
-	if baseTime.Before(today) && (len(snaps) == 0 || snaps[len(snaps)-1].Txid < base) {
+	due := !baseTime.IsZero() && baseTime.Before(today)
+	if n := len(snaps); n > 0 {
+		last := snaps[n-1]
+		due = due && last.Txid < base && last.Time.UTC().Before(today)
+	}
+	if due {
 		if err := o.tx.RetainBase(now); err != nil {
 			return err
 		}

@@ -8,7 +8,7 @@
 //	vtdb scan  <file> [prefix]
 //	vtdb dump  <file>             decoded keys, types, expiry and who wrote each value
 //	vtdb log   <file> [since]     the commit log: who changed what, with counter deltas
-//	vtdb serve <file>             HTTP server (env: VTDB_ADDR, VTDB_TOKENS, VTDB_SIGNING_KEY_FILE, VTDB_ADMIN_SOURCES)
+//	vtdb serve <file>             HTTP server (env: VTDB_ADDR, VTDB_TOKENS, VTDB_SIGNING_KEY_FILE, VTDB_ADMIN_SOURCES, VTDB_VERIFY)
 //	vtdb keygen <keyfile>         new Ed25519 signing key; prints the public key
 //	vtdb verify [-pub HEX] <bundle.json>       check a /proof bundle offline
 //	vtdb audit  [-pub HEX] -url URL <dir>      check the server against published roots; add new ones
@@ -32,6 +32,7 @@ import (
 	"github.com/Shanks07-404/vtdb/attest"
 	"github.com/Shanks07-404/vtdb/server"
 	"github.com/Shanks07-404/vtdb/store"
+	"github.com/Shanks07-404/vtdb/verify"
 )
 
 func usage() {
@@ -45,7 +46,9 @@ func usage() {
   vtdb dump  <file>
   vtdb log   <file> [since]
   vtdb serve <file>    env: VTDB_TOKENS="token=source,..." (required), VTDB_ADDR (default 127.0.0.1:8079),
-                       VTDB_SIGNING_KEY_FILE (enables /root, /roots, /proof), VTDB_ADMIN_SOURCES (default admin)
+                       VTDB_SIGNING_KEY_FILE (enables /root, /roots, /proof), VTDB_ADMIN_SOURCES (default admin),
+                       VTDB_VERIFY=portfolio (write verification), VTDB_VERIFY_EXEMPT (default admin,migration),
+                       VTDB_PROJECTS, VTDB_COMPANIES (allowed ids, comma-separated)
   vtdb keygen <keyfile>
   vtdb verify [-pub HEX] <bundle.json | ->
   vtdb audit  [-pub HEX] -url URL <dir>`)
@@ -61,7 +64,7 @@ func main() {
 	case "keygen":
 		err = keygen(os.Args[2:])
 	case "verify":
-		err = verify(os.Args[2:])
+		err = verifyBundle(os.Args[2:])
 	case "audit":
 		err = audit(os.Args[2:])
 	default:
@@ -190,7 +193,28 @@ func serve(db *vtdb.DB) error {
 	if addr == "" {
 		addr = "127.0.0.1:8079"
 	}
-	st := store.New(db, &store.Options{Logf: log.Printf})
+	opts := &store.Options{Logf: log.Printf}
+	switch v := os.Getenv("VTDB_VERIFY"); v {
+	case "", "off":
+		log.Printf("vtdb: write verification off (VTDB_VERIFY=portfolio to enable)")
+	case "portfolio":
+		exempt := []string{"admin", "migration"}
+		if e := os.Getenv("VTDB_VERIFY_EXEMPT"); e != "" {
+			exempt = strings.Split(e, ",")
+		}
+		cfg := verify.PortfolioConfig{}
+		if l := os.Getenv("VTDB_PROJECTS"); l != "" {
+			cfg.Projects = strings.Split(l, ",")
+		}
+		if l := os.Getenv("VTDB_COMPANIES"); l != "" {
+			cfg.Companies = strings.Split(l, ",")
+		}
+		opts.Policy = verify.NewPortfolioPolicy(cfg, exempt...)
+		log.Printf("vtdb: verifying writes (%s); exempt: %s", strings.Join(opts.Policy.Names(), ", "), strings.Join(exempt, ", "))
+	default:
+		return fmt.Errorf("VTDB_VERIFY=%q: only \"portfolio\" or \"off\"", v)
+	}
+	st := store.New(db, opts)
 	h, err := server.New(st, tokens, server.DefaultLimits)
 	if err != nil {
 		return err
