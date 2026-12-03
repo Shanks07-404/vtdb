@@ -77,7 +77,7 @@ func TestProvenance(t *testing.T) {
 	}
 	var got []rec
 	if err := s.Records(func(r Record) bool {
-		if r.Kind != 'x' && r.Kind != 'c' {
+		if r.Kind == 's' || r.Kind == 'h' || r.Kind == 'm' {
 			got = append(got, rec{r.Kind, r.Key, r.Field, r.Stamp})
 		}
 		return true
@@ -207,7 +207,7 @@ func TestRunSweeper(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		empty := true
-		_ = s.Records(func(r Record) bool { empty = r.Kind == 'c'; return empty })
+		_ = s.Records(func(r Record) bool { empty = r.Kind != 's' && r.Kind != 'h' && r.Kind != 'm'; return empty })
 		if empty {
 			break
 		}

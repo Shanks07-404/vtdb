@@ -450,7 +450,7 @@ func compareState(t testing.TB, s *Store, m *model, now int64, swept bool) {
 	}
 	disk := map[string]*mkey{}
 	err = s.Records(func(r Record) bool {
-		if r.Kind == 'c' || r.Kind == 'x' {
+		if r.Kind != 's' && r.Kind != 'h' && r.Kind != 'm' {
 			return true
 		}
 		e := disk[r.Key]

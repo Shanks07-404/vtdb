@@ -124,7 +124,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.pipeline(w, r)
 	case "/root", "/roots", "/proof", "/commits":
 		s.integrity(w, r)
+	case "/quarantine", "/revert", "/metrics":
+		s.admin(w, r)
 	default:
+		if strings.HasPrefix(r.URL.Path, "/quarantine/") {
+			s.admin(w, r)
+			return
+		}
 		writeError(w, http.StatusNotFound, "not found")
 	}
 }

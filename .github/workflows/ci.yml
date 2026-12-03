@@ -24,6 +24,8 @@ jobs:
       - run: go test -race -count=1 ./...
       - name: Crash test, 300 kills
         run: VTDB_CRASH_ROUNDS=300 go test -run Crash -count=1 -v .
+      - name: Attack evaluation (detection, false positives, revert precision)
+        run: VTDB_EVAL=1 go test -count=1 -v -run TestEvaluation ./internal/eval
       - name: Compatibility diff against Redis 7.0 (built binaries over the network)
         run: REDIS_ADDR=127.0.0.1:6379 scripts/compat.sh
       - name: Fuzz briefly
@@ -35,3 +37,4 @@ jobs:
           go test ./store -run '^$' -fuzz '^FuzzStoreModel$' -fuzztime 30s
           go test ./internal/btree -run '^$' -fuzz '^FuzzVerifyProof$' -fuzztime 30s
           go test ./attest -run '^$' -fuzz '^FuzzBundle$' -fuzztime 30s
+          go test ./verify -run '^$' -fuzz '^FuzzPolicy$' -fuzztime 30s
